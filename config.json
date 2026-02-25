@@ -1,0 +1,9 @@
+{
+    "osrm_host": "43.3.240.70",
+    "car_port": 5000,
+    "bike_port": 5001,
+    "walk_port": 5002,
+    "map_center_lat": 35.681,
+    "map_center_lng": 139.767,
+    "map_zoom": 11
+}

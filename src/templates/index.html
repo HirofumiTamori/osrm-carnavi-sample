@@ -1,0 +1,454 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>OSRM CarNavi Sample</title>
+    <link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css"
+        integrity="sha256-p4NxAoJBhIIN+hmNHrzRCf9tD/miZyoHS5obTRR9BMY="
+        crossorigin="anonymous">
+    <style>
+        * { margin: 0; padding: 0; box-sizing: border-box; }
+        html, body { width: 100%; height: 100%; }
+        #map { width: 100vw; height: 100vh; }
+
+        #info-panel {
+            display: none;
+            position: absolute;
+            top: 10px;
+            right: 10px;
+            z-index: 1000;
+            background: white;
+            padding: 12px 16px;
+            border-radius: 8px;
+            box-shadow: 0 2px 8px rgba(0,0,0,0.3);
+            font-family: sans-serif;
+            font-size: 14px;
+            max-width: 250px;
+        }
+        #info-panel .distance { font-weight: bold; font-size: 18px; }
+        #info-panel .duration { color: #555; margin-top: 4px; }
+
+        #loading {
+            display: none;
+            position: absolute;
+            top: 50%;
+            left: 50%;
+            transform: translate(-50%, -50%);
+            z-index: 1000;
+            background: rgba(0,0,0,0.7);
+            color: white;
+            padding: 16px 24px;
+            border-radius: 8px;
+            font-family: sans-serif;
+            font-size: 16px;
+        }
+
+        #error-panel {
+            display: none;
+            position: absolute;
+            top: 10px;
+            left: 50%;
+            transform: translateX(-50%);
+            z-index: 1000;
+            background: #e74c3c;
+            color: white;
+            padding: 12px 24px;
+            border-radius: 8px;
+            font-family: sans-serif;
+            font-size: 14px;
+            box-shadow: 0 2px 8px rgba(0,0,0,0.3);
+        }
+
+        #route-options {
+            position: absolute;
+            top: 10px;
+            left: 10px;
+            z-index: 1000;
+            background: white;
+            padding: 12px 16px;
+            border-radius: 8px;
+            box-shadow: 0 2px 8px rgba(0,0,0,0.3);
+            font-family: sans-serif;
+            font-size: 14px;
+        }
+        #route-options label {
+            cursor: pointer;
+            user-select: none;
+        }
+        #route-options label.disabled {
+            color: #aaa;
+            cursor: not-allowed;
+        }
+
+        #transport-mode {
+            position: absolute;
+            top: 10px;
+            left: 50%;
+            transform: translateX(-50%);
+            z-index: 1000;
+            background: white;
+            padding: 10px 16px;
+            border-radius: 8px;
+            box-shadow: 0 2px 8px rgba(0,0,0,0.3);
+            font-family: sans-serif;
+            font-size: 14px;
+            display: flex;
+            gap: 16px;
+            white-space: nowrap;
+        }
+        #transport-mode label {
+            cursor: pointer;
+            user-select: none;
+            display: flex;
+            align-items: center;
+            gap: 4px;
+        }
+    </style>
+</head>
+<body>
+    <div id="map"></div>
+    <div id="info-panel">
+        <div class="distance" id="route-distance"></div>
+        <div class="duration" id="route-duration"></div>
+    </div>
+    <div id="transport-mode">
+        <label><input type="radio" name="transport-mode" value="car" checked> 🚗 自動車</label>
+        <label><input type="radio" name="transport-mode" value="bike"> 🚲 自転車</label>
+        <label><input type="radio" name="transport-mode" value="foot"> 🚶 徒歩</label>
+    </div>
+    <div id="route-options">
+        <label><input type="checkbox" id="avoid-highway"> 高速道路を使わない</label>
+    </div>
+    <div id="loading">経路探索中...</div>
+    <div id="error-panel" id="error-message"></div>
+
+    <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"
+        integrity="sha256-20nQCchB9co0qIjJZRGuk2/Z9VM+kNiyxNV1lvTlZBo="
+        crossorigin="anonymous"></script>
+    <script>
+        // --- Configuration (injected by FastAPI/Jinja2) ---
+        const modeBaseUrls = {
+            car:  "{{ car_base_url }}",
+            bike: "{{ bike_base_url }}",
+            foot: "{{ walk_base_url }}",
+        };
+        let selectedMode = "car";
+        const MAP_CENTER_LAT = {{ map_center_lat }};
+        const MAP_CENTER_LNG = {{ map_center_lng }};
+        const MAP_ZOOM = {{ map_zoom }};
+
+        // --- T013/T014: Map initialization ---
+        const map = L.map("map", {
+            center: [MAP_CENTER_LAT, MAP_CENTER_LNG],
+            zoom: MAP_ZOOM,
+            dragging: true,
+            scrollWheelZoom: true,
+        });
+
+        L.tileLayer("https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png", {
+            attribution: '&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a> contributors',
+            maxZoom: 19,
+        }).addTo(map);
+
+        // --- T016: Application state management ---
+        const State = {
+            IDLE: "IDLE",
+            ORIGIN_SET: "ORIGIN_SET",
+            ROUTING: "ROUTING",
+            ROUTE_DISPLAYED: "ROUTE_DISPLAYED",
+            ERROR: "ERROR",
+        };
+
+        let appState = State.IDLE;
+        let originLatLng = null;
+        let destinationLatLng = null;
+        let originMarker = null;
+        let destinationMarker = null;
+        let routeLayer = null;
+        let stepMarkers = [];
+
+        // --- T018: Marker icons ---
+        const originIcon = L.icon({
+            iconUrl: "https://raw.githubusercontent.com/pointhi/leaflet-color-markers/master/img/marker-icon-green.png",
+            shadowUrl: "https://unpkg.com/leaflet@1.9.4/dist/images/marker-shadow.png",
+            iconSize: [25, 41],
+            iconAnchor: [12, 41],
+            popupAnchor: [1, -34],
+            shadowSize: [41, 41],
+        });
+
+        const destinationIcon = L.icon({
+            iconUrl: "https://raw.githubusercontent.com/pointhi/leaflet-color-markers/master/img/marker-icon-red.png",
+            shadowUrl: "https://unpkg.com/leaflet@1.9.4/dist/images/marker-shadow.png",
+            iconSize: [25, 41],
+            iconAnchor: [12, 41],
+            popupAnchor: [1, -34],
+            shadowSize: [41, 41],
+        });
+
+        // --- T029: Clear previous route ---
+        function clearRoute() {
+            if (originMarker) { map.removeLayer(originMarker); originMarker = null; }
+            if (destinationMarker) { map.removeLayer(destinationMarker); destinationMarker = null; }
+            if (routeLayer) { map.removeLayer(routeLayer); routeLayer = null; }
+            stepMarkers.forEach(m => map.removeLayer(m));
+            stepMarkers = [];
+            document.getElementById("info-panel").style.display = "none";
+            document.getElementById("error-panel").style.display = "none";
+            originLatLng = null;
+            destinationLatLng = null;
+            appState = State.IDLE;
+        }
+
+        // --- Clear route line/steps only (keep markers and coordinates) ---
+        function clearRouteOnly() {
+            if (routeLayer) { map.removeLayer(routeLayer); routeLayer = null; }
+            stepMarkers.forEach(m => map.removeLayer(m));
+            stepMarkers = [];
+            document.getElementById("info-panel").style.display = "none";
+            document.getElementById("error-panel").style.display = "none";
+        }
+
+        // --- T025: Loading indicator ---
+        function showLoading() {
+            document.getElementById("loading").style.display = "block";
+        }
+
+        function hideLoading() {
+            document.getElementById("loading").style.display = "none";
+        }
+
+        // --- T026: Error handling ---
+        function showError(message) {
+            const panel = document.getElementById("error-panel");
+            panel.textContent = message;
+            panel.style.display = "block";
+            appState = State.ERROR;
+        }
+
+        // --- T023: Distance/duration display ---
+        function showRouteInfo(distanceMeters, durationSeconds) {
+            const distKm = (distanceMeters / 1000).toFixed(1);
+            const durMin = Math.round(durationSeconds / 60);
+            document.getElementById("route-distance").textContent = distKm + " km";
+            document.getElementById("route-duration").textContent = "約 " + durMin + " 分";
+            document.getElementById("info-panel").style.display = "block";
+        }
+
+        // --- T024: Turn-by-turn popup helper ---
+        function getManeuverText(maneuver) {
+            const typeMap = {
+                "turn": "曲がる",
+                "new name": "道なり",
+                "depart": "出発",
+                "arrive": "到着",
+                "merge": "合流",
+                "fork": "分岐",
+                "roundabout": "ロータリー",
+                "end of road": "道の終わり",
+                "continue": "直進",
+            };
+            const modifierMap = {
+                "left": "左",
+                "right": "右",
+                "straight": "直進",
+                "slight left": "やや左",
+                "slight right": "やや右",
+                "sharp left": "大きく左",
+                "sharp right": "大きく右",
+                "uturn": "Uターン",
+            };
+            const typeText = typeMap[maneuver.type] || maneuver.type;
+            const modText = maneuver.modifier ? (modifierMap[maneuver.modifier] || maneuver.modifier) : "";
+            if (modText) {
+                return typeText + "（" + modText + "）";
+            }
+            return typeText;
+        }
+
+        // --- T021: OSRM API call ---
+        async function fetchRoute(origin, destination) {
+            // OSRM expects longitude,latitude order
+            const coords = origin.lng + "," + origin.lat + ";" + destination.lng + "," + destination.lat;
+            const excludeParam = (selectedMode === "car" && document.getElementById("avoid-highway").checked) ? "&exclude=motorway" : "";
+            const url = modeBaseUrls[selectedMode] + "/" + coords + "?steps=true&geometries=geojson&overview=full" + excludeParam;
+
+            const response = await fetch(url);
+            if (!response.ok) {
+                throw new Error("経路探索サービスに接続できません（HTTP " + response.status + "）");
+            }
+            const data = await response.json();
+
+            if (data.code === "NoRoute") {
+                throw new Error("この2地点間のルートが見つかりませんでした");
+            }
+            if (data.code === "NoSegment") {
+                throw new Error("指定した地点の近くに道路が見つかりませんでした");
+            }
+            if (data.code !== "Ok") {
+                throw new Error("経路探索エラー: " + data.code);
+            }
+
+            return data;
+        }
+
+        // --- T028: Marker dragend handler ---
+        function onMarkerDragEnd(e) {
+            const newLatLng = e.target.getLatLng();
+            if (e.target === originMarker) {
+                originLatLng = newLatLng;
+            } else {
+                destinationLatLng = newLatLng;
+            }
+            if (appState === State.ROUTE_DISPLAYED || appState === State.ERROR) {
+                clearRouteOnly();
+                doRouting();
+            }
+            // ORIGIN_SET 状態（始点のみ）の場合は座標更新のみ、リルートなし
+        }
+
+        // --- T027: Routing trigger + T022/T023/T024 integration ---
+        async function doRouting() {
+            appState = State.ROUTING;
+            showLoading();
+            if (originMarker) originMarker.dragging.disable();
+            if (destinationMarker) destinationMarker.dragging.disable();
+
+            try {
+                const data = await fetchRoute(originLatLng, destinationLatLng);
+                hideLoading();
+
+                const route = data.routes[0];
+
+                // T022: Draw route polyline
+                routeLayer = L.geoJSON(route.geometry, {
+                    style: { color: "#3388ff", weight: 5, opacity: 0.7 },
+                }).addTo(map);
+
+                // T023: Show distance and duration
+                showRouteInfo(route.distance, route.duration);
+
+                // T024: Add turn-by-turn step markers with tooltips
+                const steps = route.legs[0].steps;
+                steps.forEach(function(step) {
+                    if (!step.maneuver || !step.maneuver.location) return;
+                    const loc = step.maneuver.location; // [lng, lat]
+                    const marker = L.circleMarker([loc[1], loc[0]], {
+                        radius: 6,
+                        color: "#e67e22",
+                        fillColor: "#f39c12",
+                        fillOpacity: 0.8,
+                        weight: 2,
+                    }).addTo(map);
+
+                    const maneuverText = getManeuverText(step.maneuver);
+                    const distText = step.distance >= 1000
+                        ? (step.distance / 1000).toFixed(1) + " km"
+                        : Math.round(step.distance) + " m";
+                    const roadName = step.name || "名称なし";
+
+                    marker.bindTooltip(
+                        "<b>" + maneuverText + "</b><br>" +
+                        roadName + "<br>" +
+                        distText,
+                        { direction: "top", offset: [0, -8] }
+                    );
+
+                    stepMarkers.push(marker);
+                });
+
+                // Show/hide step markers based on zoom level
+                updateStepMarkersVisibility();
+
+
+                appState = State.ROUTE_DISPLAYED;
+            } catch (err) {
+                hideLoading();
+                showError(err.message);
+            } finally {
+                if (originMarker) originMarker.dragging.enable();
+                if (destinationMarker) destinationMarker.dragging.enable();
+            }
+        }
+
+        // --- Step markers zoom visibility ---
+        const STEP_ZOOM_THRESHOLD = 14;
+
+        function updateStepMarkersVisibility() {
+            const zoom = map.getZoom();
+            const visible = zoom >= STEP_ZOOM_THRESHOLD;
+            stepMarkers.forEach(function(m) {
+                const el = m.getElement();
+                if (el) {
+                    el.style.display = visible ? "" : "none";
+                }
+                if (!visible && m.isTooltipOpen()) {
+                    m.closeTooltip();
+                }
+            });
+        }
+
+        map.on("zoomend", updateStepMarkersVisibility);
+
+        // --- Avoid-highway checkbox: enable only for car mode ---
+        function updateAvoidHighwayState(mode) {
+            const checkbox = document.getElementById("avoid-highway");
+            const label = checkbox.closest("label");
+            const carOnly = mode === "car";
+            checkbox.disabled = !carOnly;
+            label.classList.toggle("disabled", !carOnly);
+        }
+
+        // --- Transport mode radio button handler ---
+        document.querySelectorAll("input[name='transport-mode']").forEach(function(radio) {
+            radio.addEventListener("change", function() {
+                selectedMode = this.value;
+                updateAvoidHighwayState(selectedMode);
+                if (appState === State.ROUTE_DISPLAYED || appState === State.ERROR) {
+                    clearRouteOnly();
+                    doRouting();
+                }
+            });
+        });
+
+        // --- Reroute on avoid-highway checkbox toggle ---
+        document.getElementById("avoid-highway").addEventListener("change", function() {
+            if (appState === State.ROUTE_DISPLAYED || appState === State.ERROR) {
+                clearRouteOnly();
+                doRouting();
+            }
+        });
+
+        // --- T017: Map click handler ---
+        map.on("click", function(e) {
+            if (appState === State.ROUTING) return;
+
+            // T029: Clear on click after route displayed or error
+            if (appState === State.ROUTE_DISPLAYED || appState === State.ERROR) {
+                clearRoute();
+                // Fall through to set new origin
+            }
+
+            if (appState === State.IDLE) {
+                // Set origin
+                originLatLng = e.latlng;
+                originMarker = L.marker(e.latlng, { icon: originIcon, draggable: true })
+                    .addTo(map)
+                    .bindPopup("始点")
+                    .openPopup();
+                originMarker.on("dragend", onMarkerDragEnd);
+                appState = State.ORIGIN_SET;
+            } else if (appState === State.ORIGIN_SET) {
+                // Set destination and trigger routing
+                destinationLatLng = e.latlng;
+                destinationMarker = L.marker(e.latlng, { icon: destinationIcon, draggable: true })
+                    .addTo(map)
+                    .bindPopup("終点");
+                destinationMarker.on("dragend", onMarkerDragEnd);
+                doRouting();
+            }
+        });
+    </script>
+</body>
+</html>
