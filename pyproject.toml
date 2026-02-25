@@ -1,0 +1,24 @@
+[project]
+name = "osrm-carnavi-sample"
+version = "0.1.0"
+description = "OSRM を使ったリアルタイム経路探索と地図上でのルート表示サンプル"
+requires-python = ">=3.12,<3.13"
+dependencies = [
+    "fastapi>=0.115.0",
+    "uvicorn[standard]>=0.32.0",
+    "jinja2>=3.1.0",
+    "httpx>=0.27.0",
+]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+markers = [
+    "e2e: End-to-end tests requiring browser and OSRM server",
+]
+addopts = "-m 'not e2e'"
+
+[dependency-groups]
+dev = [
+    "pytest>=8.0.0",
+    "pytest-playwright>=0.5.0",
+]
